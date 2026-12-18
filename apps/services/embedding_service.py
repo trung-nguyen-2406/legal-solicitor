@@ -43,7 +43,7 @@ class EmbeddingService:
             tok_dir = os.path.dirname(self.onnx_path) if os.path.isfile(model_name_or_path) else model_name_or_path
             self.tokenizer = AutoTokenizer.from_pretrained(tok_dir)
         else:
-            self.model = BGEM3FlagModel(model_name_or_path, use_fp16=use_fp16, device=device)
+            self.model = BGEM3FlagModel(model_name_or_path, use_fp16=use_fp16, devices=device)
 
     def encode(self, texts: Union[str, List[str]], batch_size: int = 12) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
         is_single = isinstance(texts, str)

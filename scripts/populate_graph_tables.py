@@ -25,24 +25,37 @@ RE_DOC_REL_CONTEXT = re.compile(
 )
 
 
-def classify_relation(verb: str) -> str:
+RE_EFFECT_CLAUSE = re.compile(r"Điều\s+\d+[a-zđ]?\.\s*(?:Hiệu lực|Điều khoản thi hành|Tổ chức thực hiện|Bãi bỏ|Thay thế)", re.IGNORECASE)
+RE_PART_OF = re.compile(r"\b(?:điều|khoản|điểm|chương|mục|phụ lục)\b", re.IGNORECASE)
+
+
+def classify_relation(verb: str, span: str = "") -> str:
+    """Relation named by a change verb. Replacing or repealing only part of a document ("bãi bỏ khoản 2
+    Điều 5 Nghị định X") changes it, so it counts as amends; replaces means the whole document."""
     v = verb.lower()
     if "sửa đổi" in v:
         return "amends"
     if "bổ sung" in v:
         return "supplements"
     if "thay thế" in v or "bãi bỏ" in v:
-        return "replaces"
+        return "amends" if RE_PART_OF.search(span) else "replaces"
     if "hướng dẫn" in v:
         return "guides"
     return "cites"
+
+
+def relations_in(text: str):
+    """(relation, target number) for every change verb followed by a document number in text."""
+    for m in RE_DOC_REL_CONTEXT.finditer(text):
+        verb, target = m.group(1), m.group(2)
+        yield classify_relation(verb, m.group(0)[len(verb):m.start(2) - m.start()]), target.upper()
 
 
 def norm_article(num_part: str) -> str:
     return f"Điều {num_part.lower()}" if num_part[-1:].isalpha() else f"Điều {num_part}"
 
 
-def populate(dry_run: bool = False, batch_size: int = 5000) -> None:
+def populate(dry_run: bool = False, batch_size: int = 5000, rebuild: bool = False) -> None:
     t0 = time.perf_counter()
     load_dotenv(".env")
     dsn = os.getenv("DATABASE_DSN")
@@ -68,11 +81,9 @@ def populate(dry_run: bool = False, batch_size: int = 5000) -> None:
     for doc_id, doc_num, doc_title in docs:
         src_num = (doc_num or "").strip().upper()
         title = doc_title or ""
-        for verb, target_raw in RE_DOC_REL_CONTEXT.findall(title):
-            tgt_num = target_raw.upper()
+        for rel_type, tgt_num in relations_in(title):
             tgt_id = doc_num_to_id.get(tgt_num)
             if tgt_id and tgt_id != doc_id:
-                rel_type = classify_relation(verb)
                 rel_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"rel:{doc_id}:{tgt_id}:{rel_type}"))
                 relations_map[(doc_id, tgt_id)] = (rel_id, doc_id, tgt_id, rel_type, f"title:{src_num}->{tgt_num}")
 
@@ -98,12 +109,12 @@ def populate(dry_run: bool = False, batch_size: int = 5000) -> None:
                 article_to_chunk[(own_doc_num, own_art)] = cid
 
             text = raw_content or ""
-            if own_art in ("Điều 1", "Điều 2", "Điều 3") or len(text) < 1200:
-                for verb, target_raw in RE_DOC_REL_CONTEXT.findall(text):
-                    tgt_num = target_raw.upper()
+            is_effect_clause = bool(RE_EFFECT_CLAUSE.search(breadcrumb or ""))
+            if own_art in ("Điều 1", "Điều 2", "Điều 3") or len(text) < 1200 or is_effect_clause:
+                for rel_type, tgt_num in relations_in(text):
                     tgt_id = doc_num_to_id.get(tgt_num)
-                    if tgt_id and tgt_id != doc_id and (doc_id, tgt_id) not in relations_map:
-                        rel_type = classify_relation(verb)
+                    known = relations_map.get((doc_id, tgt_id))
+                    if tgt_id and tgt_id != doc_id and (known is None or known[3] == "cites"):
                         rel_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"rel:{doc_id}:{tgt_id}:{rel_type}"))
                         relations_map[(doc_id, tgt_id)] = (
                             rel_id,
@@ -149,6 +160,15 @@ def populate(dry_run: bool = False, batch_size: int = 5000) -> None:
         conn.close()
         return
 
+    if rebuild:
+        with conn.cursor() as cur:
+            cur.execute("TRUNCATE provision_references")
+            # only this script's own links (notes title:, body:, ref:); those from effect clauses, amendment
+            # instructions and official lists are written by other scripts and kept
+            cur.execute("DELETE FROM document_relations WHERE note ~ '^(title|body|ref):'")
+        conn.commit()
+        print("      --rebuild: emptied provision_references and this script's document_relations.")
+
     with conn.cursor() as cur:
         for i in range(0, len(rel_rows), batch_size):
             batch = rel_rows[i : i + batch_size]
@@ -179,14 +199,42 @@ def populate(dry_run: bool = False, batch_size: int = 5000) -> None:
                 page_size=batch_size,
             )
             conn.commit()
-    print(f"[4/4] Inserted {len(ref_rows)} rows into provision_references in {time.perf_counter() - t0:.1f}s total.")
+    print(f"[4/5] Inserted {len(ref_rows)} rows into provision_references.")
+
+    mark_replaced(conn)
+    print(f"[5/5] Done in {time.perf_counter() - t0:.1f}s total.")
     conn.close()
+
+
+def mark_replaced(conn) -> None:
+    """effective_status = 'replaced' for documents a newer document replaces as a whole, 'active' for the
+    rest. A lower-ranked document "replacing" a higher-ranked one (a Thông tư replacing a Nghị định) is
+    an extraction mistake and does not count, as in the structured-query views. Only documents whose
+    status has no better source (status_source 'official' or 'effect') are touched."""
+    year = lambda d: rf"COALESCE(EXTRACT(YEAR FROM {d}.issued_date)::int, substring({d}.doc_number from '/((?:19|20)\d{{2}})/')::int)"
+    rank = lambda d: f"array_position(ARRAY['Thông tư', 'Nghị định', 'Luật', 'Bộ luật']::text[], {d}.doc_type)"
+    replaced = f"""EXISTS (
+                SELECT 1 FROM document_relations r JOIN legal_documents s ON s.doc_id = r.source_doc_id
+                WHERE r.target_doc_id = d.doc_id AND r.relation_type = 'replaces'
+                  AND {year('s')} >= {year('d')}
+                  AND COALESCE({rank('s')}, 0) >= COALESCE({rank('d')}, 0))"""
+    with conn.cursor() as cur:
+        cur.execute("ALTER TABLE legal_documents ADD COLUMN IF NOT EXISTS status_source TEXT")
+        cur.execute(f"""
+            UPDATE legal_documents d SET effective_status = CASE WHEN {replaced} THEN 'replaced' ELSE 'active' END,
+                                         status_source = CASE WHEN {replaced} THEN 'relation' END
+            WHERE d.status_source IS NULL OR d.status_source = 'relation'""")
+        cur.execute("SELECT effective_status, count(*) FROM legal_documents GROUP BY 1 ORDER BY 1")
+        counts = dict(cur.fetchall())
+    conn.commit()
+    print(f"      effective_status: {counts}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Extract and count edges without writing to PostgreSQL")
     parser.add_argument("--batch-size", type=int, default=5000)
+    parser.add_argument("--rebuild", action="store_true", help="Empty both tables first, so changed relation types replace the old rows")
     args = parser.parse_args()
-    populate(dry_run=args.dry_run, batch_size=args.batch_size)
+    populate(dry_run=args.dry_run, batch_size=args.batch_size, rebuild=args.rebuild)
 

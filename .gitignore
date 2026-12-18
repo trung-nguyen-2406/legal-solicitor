@@ -9,3 +9,11 @@ mlruns
 *.db
 mlflow.db-*
 .vscode
+# run outputs and raw data
+results/
+graph.html
+.pytest_cache
+# raw prompts and replies of the Gemini labelling; the parsed golds next to them are kept
+experiments/*/gemini/*batch*.txt
+experiments/*/gemini/*reply*.txt
+experiments/acetrain/tasks.json

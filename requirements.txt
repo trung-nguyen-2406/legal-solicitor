@@ -1,0 +1,31 @@
+# Versions used on the server (Python 3.12). Install torch for your CUDA version first: https://pytorch.org
+# API and pipelines
+fastapi==0.165.0
+uvicorn==0.54.0
+pydantic==2.14.3
+python-dotenv==1.2.3
+httpx==0.28.1
+langgraph==1.2.18
+mlflow==3.17.2
+redis==8.1.0
+psycopg2-binary==2.9.10
+qdrant-client==1.20.0
+sqlglot==30.29.0
+pyahocorasick==2.3.1
+numpy
+torch==2.14.1
+transformers==5.23.0
+FlagEmbedding==1.4.2
+# int8 reranker on the CPU (apps/main.py)
+onnxruntime==1.31.1
+# corpus building, training and experiments
+pyarrow==26.0.1
+datasets==5.2.0
+huggingface_hub==2.4.0
+scipy
+peft==0.21.3
+accelerate==1.16.0
+sentence-transformers==6.3.0
+openai==3.66.0
+# tests
+pytest==9.2.0

@@ -89,6 +89,7 @@ def load_articles(cur) -> Dict[Tuple[str, str], Dict[str, Any]]:
                 "tokens": 0,
                 "parts": [],
                 "chunk_ids": [],
+                "group": breadcrumb.split(" > Điều")[0],
             },
         )
         item["tokens"] += tokens or 0
